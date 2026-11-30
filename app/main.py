@@ -21,8 +21,8 @@ manager = SessionManager(DATA_DIR)
 
 app = FastAPI(
     title="部署日志双路分页器",
-    summary="同一份部署日志：按级别查报错、按耗时下限查慢请求；单次解压、字节上限背压。",
-    version="0.1.0",
+    summary="同一份部署日志：按级别查报错、按耗时下限查慢请求；单次解压、字节上限背压、按会话整块回收卷空间。",
+    version="0.2.0",
 )
 
 
@@ -81,6 +81,19 @@ def delete_session(sid: str):
     if not manager.close(sid):
         raise HTTPException(status_code=404, detail=f"session {sid!r} not found")
     return {"deleted": sid}
+
+
+@app.post("/sessions/{sid}/reclaim", tags=["reclaim"])
+def reclaim_space(sid: str):
+    """按会话回收卷空间：对解压已读入、后续无需再从卷上读取的压缩前缀整块打洞。
+
+    两路仍有未确认页也可回收；回收与取页可交错，续扫行号/正文不变，
+    源包仍只解压一遍。返回回收前后磁盘实占字节与本次实际释放量；
+    回收失败返回 409，会话仍可取页并重试。
+    """
+    sess = _get(sid)
+    with sess.lock:
+        return sess.reclaim_space()
 
 
 @app.post("/sessions/{sid}/streams/{stream}/pages/next", tags=["pages"])

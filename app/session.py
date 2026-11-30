@@ -13,11 +13,22 @@
 * 背压：staged_bytes + 下一行字节 > max_pending_bytes 时暂停扫描；
   任一路确认一页或取消后释放无人再等的正文，下次取页时若空间够就接着扫。
 * 短页：EOF、暂停、或另一路停读（取消）时，有结果即交付不足 page_size 的短页。
+* 卷空间回收（reclaim）：对“解压已读入、后续无需再从卷上读取”的压缩前缀，
+  用 fallocate(PUNCH_HOLE|KEEP_SIZE) 整块打洞；只回收底层 fd 已消费偏移之前、
+  按块对齐的整前缀，缓冲中未消费的压缩字节与未读部分绝不触碰。打洞用独立
+  O_RDWR fd，顺序解压句柄保持不变，因此源包仍只解压一遍、续扫行号与正文不变；
+  已发页正文在内存暂存区，回收后仍可按原页号重取/确认。失败转 ReclaimFailed，
+  记账不变且可重试。
 """
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
+import errno
 import gzip
 import json
+import os
+import platform
 import shutil
 import threading
 import uuid
@@ -28,6 +39,10 @@ from typing import IO
 ERRORS = "errors"
 SLOW = "slow"
 STREAMS = (ERRORS, SLOW)
+
+# fallocate(2) 标志：打洞并保留逻辑文件大小（回收后读洞返回全零）。
+_FALLOC_FL_KEEP_SIZE = 0x01
+_FALLOC_FL_PUNCH_HOLE = 0x02
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +70,53 @@ class PageAlreadyConfirmed(SessionError):
 
 class SourceNotGzip(SessionError):
     status_code = 400
+
+
+class ReclaimFailed(SessionError):
+    """回收磁盘空间失败；会话状态不变，仍可取页并重试回收。"""
+
+    status_code = 409
+
+
+def _load_libc() -> ctypes.CDLL | None:
+    if platform.system() != "Linux":
+        return None
+    name = ctypes.util.find_library("c") or "libc.so.6"
+    try:
+        libc = ctypes.CDLL(name, use_errno=True)
+    except OSError:
+        return None
+    # 显式声明签名，避免 64 位偏移被当 32 位 int 截断
+    libc.fallocate.restype = ctypes.c_int
+    libc.fallocate.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_longlong,
+        ctypes.c_longlong,
+    ]
+    return libc
+
+
+_LIBC = _load_libc()
+
+
+def punch_hole(fd: int, length: int) -> None:
+    """在打开的文件 [0, length) 上打洞，回收整盘块。
+
+    仅以块对齐长度调用；失败抛 OSError（errno 保留），由上层转 ReclaimFailed。
+    测试可 monkeypatch ``app.session.punch_hole`` 注入失败。
+    """
+    if _LIBC is None:
+        raise OSError(errno.ENOTSUP, "hole punching is only supported on Linux")
+    rc = _LIBC.fallocate(
+        fd,
+        _FALLOC_FL_KEEP_SIZE | _FALLOC_FL_PUNCH_HOLE,
+        0,
+        ctypes.c_longlong(length),
+    )
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +178,12 @@ class Session:
         self._lookahead_no: int | None = None
         self.eof = False
         self.broken = False  # gzip 中途损坏
+
+        # 磁盘回收：对“已读入、后续无需再从卷上读取”的压缩前缀整块打洞。
+        # gzip 句柄以 O_RDONLY 打开，打洞另开一个独立的 O_RDWR fd（惰性打开）。
+        self._punch_fh: IO[bytes] | None = None
+        self._punched_bytes = 0  # 已打洞区间的长度（块对齐，单调递增）
+        self._reclaimed_disk_bytes = 0  # 历次回收累计实际释放的磁盘字节
 
         self.lines: dict[int, StagedLine] = {}
         self.staged_bytes = 0
@@ -298,6 +366,89 @@ class Session:
             del self.lines[line_no]
 
     # ------------------------------------------------------------------
+    # 磁盘回收（打洞）：只回收已读入的压缩前缀中的整块
+    # ------------------------------------------------------------------
+    def _raw_io(self) -> IO[bytes]:
+        """gzip 句柄最底层的原始文件对象（FileIO）。"""
+        inner = getattr(self._fh, "myfileobj", None) or getattr(self._fh, "fileobj")
+        raw = getattr(inner, "raw", inner)  # BufferedReader -> FileIO
+        return raw
+
+    def _consumed_compressed_offset(self) -> int:
+        """底层文件 fd 已消费的压缩字节偏移。
+
+        BufferedReader 已从磁盘拉到缓冲、但 DecompressReader 尚未取走的
+        字节仍可能被读取，必须留在洞外，因此以原始 fd 的位置为安全上界。
+        """
+        return os.lseek(self._raw_io().fileno(), 0, os.SEEK_CUR)
+
+    @staticmethod
+    def _disk_bytes(path: Path) -> int:
+        """文件在卷上的实际占用字节（st_blocks * 512，含已分配的洞外块）。"""
+        return os.stat(path).st_blocks * 512
+
+    def reclaim_space(self) -> dict:
+        """回收已读压缩前缀中的整块磁盘空间。
+
+        * 即使两路都还有未确认页也可回收：已发页的正文在内存暂存区，
+          按原页号重取/确认不依赖卷上的压缩前缀；
+        * 与取页交错安全：只打洞原始 fd 已消费之前的块，未读日志沿原
+          进度继续解压，行号与正文不变，源包仍只解压一遍；
+        * 重复调用只对新增的块打洞，本次实际释放量单独计量；
+        * 失败抛 ReclaimFailed：不改动任何记账，会话仍可取页并重试。
+        """
+        try:
+            consumed = self._consumed_compressed_offset()
+            frsize = os.statvfs(self.gz_path).f_frsize
+            # 整块回收：长度向下取整到块边界，绝不触碰半块（含未读字节）
+            target = (consumed // frsize) * frsize
+            if target <= self._punched_bytes:
+                # 没有新的整可读前缀：本次不释放任何空间（幂等）
+                before = self._disk_bytes(self.gz_path)
+                return self._reclaim_payload(before, before, 0)
+
+            if self._punch_fh is None:
+                self._punch_fh = open(self.gz_path, "r+b", buffering=0)
+            before = self._disk_bytes(self.gz_path)
+            try:
+                punch_hole(self._punch_fh.fileno(), target)
+            except OSError as exc:
+                # 回收失败：打洞未生效或部分生效也不更新记账，
+                # 卷上数据与会话状态均保持可用，允许原样重试。
+                raise ReclaimFailed(
+                    f"reclaim failed on {self.gz_path.name}: {exc.strerror or exc}"
+                ) from exc
+            after = self._disk_bytes(self.gz_path)
+            freed = before - after
+            if freed < 0:  # 卷上记账异常时不允许虚报释放量
+                freed = 0
+            self._punched_bytes = target
+            self._reclaimed_disk_bytes += freed
+            return self._reclaim_payload(before, after, freed)
+        except OSError as exc:
+            # stat/lseek/open 等前置操作失败：会话状态未改，可重试
+            raise ReclaimFailed(
+                f"reclaim failed on {self.gz_path.name}: {exc.strerror or exc}"
+            ) from exc
+
+    def _reclaim_payload(self, before: int, after: int, freed: int) -> dict:
+        consumed = self._consumed_compressed_offset()
+        frsize = os.statvfs(self.gz_path).f_frsize
+        return {
+            "session_id": self.id,
+            "disk_bytes_before": before,
+            "disk_bytes_after": after,
+            "reclaimed_bytes": freed,
+            "total_reclaimed_bytes": self._reclaimed_disk_bytes,
+            "punched_prefix_bytes": self._punched_bytes,
+            "consumed_compressed_bytes": consumed,
+            "reclaimable_bytes": max(
+                0, (consumed // frsize) * frsize - self._punched_bytes
+            ),
+            "logical_file_size": self.gz_path.stat().st_size,
+        }
+
+    # ------------------------------------------------------------------
     # 状态与清理
     # ------------------------------------------------------------------
     def status(self) -> dict:
@@ -320,6 +471,12 @@ class Session:
                 {"line_no": no, "bytes": len(l.body), "refs": sorted(l.refs)}
                 for no, l in sorted(self.lines.items())
             ],
+            "disk": {
+                "logical_file_size": self.gz_path.stat().st_size,
+                "disk_bytes": self._disk_bytes(self.gz_path),
+                "punched_prefix_bytes": self._punched_bytes,
+                "total_reclaimed_bytes": self._reclaimed_disk_bytes,
+            },
             "streams": {
                 name: {
                     "cancelled": st.cancelled,
@@ -334,6 +491,11 @@ class Session:
         }
 
     def close(self) -> None:
+        try:
+            if self._punch_fh is not None:
+                self._punch_fh.close()
+        except Exception:
+            pass
         try:
             self._fh.close()
         except Exception:
